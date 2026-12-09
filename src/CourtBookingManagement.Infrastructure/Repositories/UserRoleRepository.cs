@@ -1,5 +1,6 @@
 using System.Data;
 using CourtBookingManagement.Application.Abstractions.Data;
+using CourtBookingManagement.Application.Roles;
 using CourtBookingManagement.Application.UserRoles.Models.Responses;
 using CourtBookingManagement.Application.UserRoles.Repositories;
 using Dapper;
@@ -78,13 +79,14 @@ public sealed class UserRoleRepository(ISqlConnectionFactory sqlConnectionFactor
                 r.name AS RoleName
             FROM auth.roles r
             WHERE r.id = ANY(@RoleIds)
+              AND r.code = ANY(@ManagedCodes)
               AND r.deleted_at IS NULL
               AND r.is_active = TRUE;
             """;
 
         using var connection = sqlConnectionFactory.CreateConnection();
         var items = await connection.QueryAsync<RoleItemResponse>(
-            new CommandDefinition(sql, new { RoleIds = roleIds.ToArray() }, cancellationToken: cancellationToken));
+            new CommandDefinition(sql, new { RoleIds = roleIds.ToArray(), ManagedCodes = ManagedRoles.Codes }, cancellationToken: cancellationToken));
 
         return items.AsList();
     }
@@ -142,6 +144,22 @@ public sealed class UserRoleRepository(ISqlConnectionFactory sqlConnectionFactor
         Guid userId,
         CancellationToken cancellationToken)
     {
+        using var connection = sqlConnectionFactory.CreateConnection();
+        return await GetUserRoleAssignmentAsync(userId, connection, null, cancellationToken);
+    }
+
+    public Task<UserRoleAssignmentResponse?> GetUserRoleAssignmentAsync(
+        Guid userId,
+        IDbTransaction transaction,
+        CancellationToken cancellationToken) =>
+        GetUserRoleAssignmentAsync(userId, transaction.Connection!, transaction, cancellationToken);
+
+    private static async Task<UserRoleAssignmentResponse?> GetUserRoleAssignmentAsync(
+        Guid userId,
+        IDbConnection connection,
+        IDbTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
         const string userSql = """
             SELECT
                 u.id AS UserId,
@@ -164,11 +182,10 @@ public sealed class UserRoleRepository(ISqlConnectionFactory sqlConnectionFactor
             ORDER BY r.code;
             """;
 
-        using var connection = sqlConnectionFactory.CreateConnection();
         var parameters = new { UserId = userId };
 
         var assignment = await connection.QuerySingleOrDefaultAsync<UserRoleAssignmentResponse>(
-            new CommandDefinition(userSql, parameters, cancellationToken: cancellationToken));
+            new CommandDefinition(userSql, parameters, transaction, cancellationToken: cancellationToken));
 
         if (assignment is null)
         {
@@ -176,15 +193,66 @@ public sealed class UserRoleRepository(ISqlConnectionFactory sqlConnectionFactor
         }
 
         var roles = await connection.QueryAsync<RoleItemResponse>(
-            new CommandDefinition(rolesSql, parameters, cancellationToken: cancellationToken));
+            new CommandDefinition(rolesSql, parameters, transaction, cancellationToken: cancellationToken));
 
         assignment.Roles = roles.AsList();
         return assignment;
     }
 
+    public async Task<bool> LockUserAsync(
+        Guid userId,
+        IDbTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT u.id
+            FROM auth.users u
+            WHERE u.id = @UserId AND u.deleted_at IS NULL
+            FOR UPDATE;
+            """;
+
+        var id = await transaction.Connection!.QuerySingleOrDefaultAsync<Guid?>(
+            new CommandDefinition(sql, new { UserId = userId }, transaction, cancellationToken: cancellationToken));
+        return id.HasValue;
+    }
+
+    public async Task<IReadOnlyList<RoleItemResponse>> GetActiveRolesAsync(
+        IReadOnlyCollection<Guid> roleIds,
+        IDbTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT r.id AS RoleId, r.code AS RoleCode, r.name AS RoleName
+            FROM auth.roles r
+            WHERE r.id = ANY(@RoleIds) AND r.deleted_at IS NULL AND r.is_active = TRUE
+              AND r.code = ANY(@ManagedCodes)
+            FOR SHARE;
+            """;
+
+        var roles = await transaction.Connection!.QueryAsync<RoleItemResponse>(
+            new CommandDefinition(sql, new { RoleIds = roleIds.ToArray(), ManagedCodes = ManagedRoles.Codes }, transaction, cancellationToken: cancellationToken));
+        return roles.AsList();
+    }
+
+    public async Task RemoveOtherRolesAsync(
+        Guid userId,
+        IReadOnlyCollection<Guid> roleIds,
+        IDbTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            DELETE FROM auth.user_roles
+            WHERE user_id = @UserId AND NOT (role_id = ANY(@RoleIds));
+            """;
+
+        await transaction.Connection!.ExecuteAsync(
+            new CommandDefinition(sql, new { UserId = userId, RoleIds = roleIds.ToArray() }, transaction, cancellationToken: cancellationToken));
+    }
+
     public async Task AssignRoleAsync(
         Guid userId,
         Guid roleId,
+        Guid assignedBy,
         IDbTransaction transaction,
         CancellationToken cancellationToken)
     {
@@ -193,20 +261,22 @@ public sealed class UserRoleRepository(ISqlConnectionFactory sqlConnectionFactor
             (
                 user_id,
                 role_id,
-                assigned_at
+                assigned_at,
+                assigned_by
             )
             VALUES
             (
                 @UserId,
                 @RoleId,
-                NOW()
+                NOW(),
+                @AssignedBy
             )
             ON CONFLICT (user_id, role_id) DO NOTHING;
             """;
 
         await transaction.Connection!.ExecuteAsync(new CommandDefinition(
             sql,
-            new { UserId = userId, RoleId = roleId },
+            new { UserId = userId, RoleId = roleId, AssignedBy = assignedBy },
             transaction,
             cancellationToken: cancellationToken));
     }

@@ -1,3 +1,5 @@
+using CourtBookingManagement.Application.Common.Constants;
+
 namespace CourtBookingManagement.Application.Matching.Models.Responses;
 
 public sealed class PlayerMatchResponse
@@ -7,6 +9,8 @@ public sealed class PlayerMatchResponse
     public string Title { get; set; } = string.Empty;
 
     public Guid BranchId { get; set; }
+
+    public Guid? BookingId { get; set; }
 
     public string BranchName { get; set; } = string.Empty;
 
@@ -19,6 +23,8 @@ public sealed class PlayerMatchResponse
     public TimeOnly EndTime { get; set; }
 
     public string SkillLevel { get; set; } = string.Empty;
+
+    public string GenderPreference { get; set; } = GenderPreferences.Both;
 
     public int MaxPlayers { get; set; }
 

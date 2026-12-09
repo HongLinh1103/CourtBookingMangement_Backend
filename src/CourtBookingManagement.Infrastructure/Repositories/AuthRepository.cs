@@ -20,6 +20,37 @@ public sealed class AuthRepository(ApplicationDbContext dbContext) : IAuthReposi
         return entity is null ? null : entity.ToDomain();
     }
 
+    public async Task<CourtBookingManagement.Domain.Users.User?> GetByPhoneNumberAsync(string phoneNumber, CancellationToken cancellationToken = default)
+    {
+        var localNumber = phoneNumber.StartsWith("+84", StringComparison.Ordinal) && phoneNumber.Length == 12
+            ? "0" + phoneNumber[3..]
+            : phoneNumber;
+        var internationalNumber = localNumber.StartsWith('0') && localNumber.Length == 10
+            ? "+84" + localNumber[1..]
+            : phoneNumber;
+        var entities = await _dbContext.Set<CourtBookingManagement.Infrastructure.Persistence.Entities.User>()
+            .AsNoTracking()
+            .Where(user => (user.PhoneNumber == localNumber || user.PhoneNumber == internationalNumber) &&
+                user.DeletedAt == null)
+            .Take(2)
+            .ToListAsync(cancellationToken);
+
+        return entities.Count == 1 ? entities[0].ToDomain() : null;
+    }
+
+    public async Task<bool> TryUpdatePasswordAsync(
+        CourtBookingManagement.Domain.Users.User user, string previousHash, CancellationToken cancellationToken)
+    {
+        var updated = await dbContext.Users
+            .Where(entity => entity.Id == user.Id && entity.IsActive && entity.DeletedAt == null &&
+                entity.PasswordHash == previousHash)
+            .ExecuteUpdateAsync(values => values
+                .SetProperty(entity => entity.PasswordHash, user.PasswordHash)
+                .SetProperty(entity => entity.UpdatedAt, user.UpdatedAt)
+                .SetProperty(entity => entity.UpdatedBy, user.Id), cancellationToken);
+        return updated == 1;
+    }
+
     public async Task<RefreshTokenRecord?> GetRefreshTokenByHashAsync(string tokenHash, CancellationToken cancellationToken = default)
     {
         var entity = await _dbContext.RefreshTokens

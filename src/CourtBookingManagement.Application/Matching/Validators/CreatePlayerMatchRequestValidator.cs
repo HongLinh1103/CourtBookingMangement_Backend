@@ -1,3 +1,4 @@
+using CourtBookingManagement.Application.Common.Constants;
 using CourtBookingManagement.Application.Matching.Models.Requests;
 using FluentValidation;
 
@@ -7,7 +8,18 @@ public sealed class CreatePlayerMatchRequestValidator : AbstractValidator<Create
 {
     public CreatePlayerMatchRequestValidator()
     {
+
+        RuleFor(x => x.BookingId).NotEmpty();
+
         RuleFor(x => x.BranchId).NotEmpty();
+
+        RuleFor(x => x.SkillLevel)
+            .Must(skillLevel => SkillLevels.All.Contains(skillLevel, StringComparer.Ordinal))
+            .WithMessage("Invalid Skill Level.");
+
+        RuleFor(x => x.GenderPreference)
+            .Must(genderPreference => GenderPreferences.All.Contains(genderPreference, StringComparer.Ordinal))
+            .WithMessage("Invalid gender preference.");
 
         RuleFor(x => x.Title)
             .NotEmpty()
@@ -39,6 +51,12 @@ public sealed class CreatePlayerMatchRequestValidator : AbstractValidator<Create
         RuleFor(x => x.MaxPlayers)
             .InclusiveBetween(2, 20)
             .WithMessage("Max players must be between 2 and 20.");
+
+        RuleFor(x => x.CurrentPlayers)
+            .GreaterThanOrEqualTo(1)
+            .WithMessage("Current players must include the match host.")
+            .LessThanOrEqualTo(x => x.MaxPlayers)
+            .WithMessage("Current players cannot exceed maximum players.");
 
         RuleFor(x => x.FeePerPlayer)
             .GreaterThanOrEqualTo(0m)

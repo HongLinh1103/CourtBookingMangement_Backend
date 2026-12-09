@@ -16,6 +16,52 @@ public sealed class BranchRepository(
     ApplicationDbContext dbContext,
     ISqlConnectionFactory sqlConnectionFactory) : IBranchRepository
 {
+    public async Task<IReadOnlyList<BranchLookupResponse>> GetBranchesForUserAsync(
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT b.id AS Id,
+                   b.owner_id AS OwnerId,
+                   b.name AS Name
+            FROM core.branches b
+            JOIN auth.users u ON u.id = @UserId AND u.is_active AND u.deleted_at IS NULL
+            WHERE b.is_active
+              AND b.deleted_at IS NULL
+              AND (
+                  EXISTS (
+                      SELECT 1
+                      FROM core.owners o
+                      WHERE o.id = b.owner_id
+                        AND o.user_id = @UserId
+                        AND o.is_active
+                        AND o.deleted_at IS NULL
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM auth.branch_user_roles bur
+                      JOIN auth.roles r ON r.id = bur.role_id
+                      WHERE bur.branch_id = b.id
+                        AND bur.user_id = u.id
+                        AND bur.is_active
+                        AND bur.removed_at IS NULL
+                        AND r.code IN ('BRANCH_MANAGER', 'STAFF')
+                        AND r.is_active
+                        AND r.deleted_at IS NULL
+                  )
+              )
+            ORDER BY b.name ASC, b.id ASC;
+            """;
+
+        using var connection = sqlConnectionFactory.CreateConnection();
+        var branches = await connection.QueryAsync<BranchLookupResponse>(new CommandDefinition(
+            sql,
+            new { UserId = userId },
+            cancellationToken: cancellationToken));
+
+        return branches.AsList();
+    }
+
     public async Task<IReadOnlyList<BranchLookupResponse>> GetBranchesByOwnerAsync(
         Guid ownerId,
         CancellationToken cancellationToken)
@@ -119,7 +165,6 @@ public sealed class BranchRepository(
             .Include(item => item.Amenities)
             .Include(item => item.BranchImages)
             .Include(item => item.OperatingHours)
-            .Include(item => item.Courts)
             .Include(item => item.BranchPricings)
             .SingleOrDefaultAsync(item => item.Id == branchId && item.DeletedAt == null, cancellationToken);
 
@@ -147,7 +192,6 @@ public sealed class BranchRepository(
         dbContext.BranchImages.RemoveRange(branch.BranchImages);
         dbContext.OperatingHours.RemoveRange(branch.OperatingHours);
         dbContext.BranchPricings.RemoveRange(branch.BranchPricings);
-        dbContext.Courts.RemoveRange(branch.Courts);
 
         await SaveChangesAsync(cancellationToken);
 
@@ -185,16 +229,49 @@ public sealed class BranchRepository(
         }));
         await SaveChangesAsync(cancellationToken);
 
-        dbContext.Courts.AddRange(data.Courts.Select(court => new Court
+        var existingCourts = await dbContext.Courts
+            .Where(court => court.BranchId == branchId)
+            .ToDictionaryAsync(court => court.CourtNumber, cancellationToken);
+        var requestedNumbers = data.Courts.Select(court => court.CourtNumber).ToHashSet();
+
+        foreach (var requested in data.Courts)
         {
-            BranchId = branchId,
-            CourtNumber = court.CourtNumber,
-            Name = court.Name,
-            Status = "active",
-            IsActive = court.IsActive,
-            CreatedBy = updatedBy,
-            UpdatedBy = updatedBy
-        }));
+            if (!existingCourts.TryGetValue(requested.CourtNumber, out var court))
+            {
+                dbContext.Courts.Add(new Court
+                {
+                    BranchId = branchId,
+                    CourtNumber = requested.CourtNumber,
+                    Name = requested.Name,
+                    Status = "active",
+                    IsActive = requested.IsActive,
+                    CreatedBy = updatedBy,
+                    UpdatedBy = updatedBy
+                });
+                continue;
+            }
+
+            if (court.Name == requested.Name && court.IsActive == requested.IsActive && court.DeletedAt is null)
+                continue;
+
+            court.Name = requested.Name;
+            court.IsActive = requested.IsActive;
+            court.DeletedAt = null;
+            court.DeletedBy = null;
+            court.UpdatedAt = branch.UpdatedAt;
+            court.UpdatedBy = updatedBy;
+        }
+
+        foreach (var court in existingCourts.Values.Where(court =>
+            court.DeletedAt is null && !requestedNumbers.Contains(court.CourtNumber)))
+        {
+            court.IsActive = false;
+            court.DeletedAt = branch.UpdatedAt;
+            court.DeletedBy = updatedBy;
+            court.UpdatedAt = branch.UpdatedAt;
+            court.UpdatedBy = updatedBy;
+        }
+
         await SaveChangesAsync(cancellationToken);
         return true;
     }

@@ -2,13 +2,17 @@ using System.Data;
 using CourtBookingManagement.Application.Abstractions.Clock;
 using CourtBookingManagement.Application.Abstractions.Data;
 using CourtBookingManagement.Application.Auth.DTOs;
+using CourtBookingManagement.Application.Auth.Exceptions;
 using CourtBookingManagement.Application.Auth.Interfaces;
 using CourtBookingManagement.Application.Customers.Models.Requests;
 using CourtBookingManagement.Application.Customers.Repositories;
+using CourtBookingManagement.Application.Profiles.Repositories;
 using CourtBookingManagement.Application.Roles.Repositories;
 using CourtBookingManagement.Application.UserRoles.Repositories;
 using CourtBookingManagement.Domain.Abstractions;
 using CourtBookingManagement.Domain.Users;
+using FluentValidation;
+using Microsoft.Extensions.Logging;
 
 namespace CourtBookingManagement.Application.Auth.Services;
 
@@ -22,13 +26,17 @@ public sealed class AuthService : IAuthService
         "Auth.CustomerRoleNotConfigured",
         "Configuration error. CUSTOMER role does not exist.");
 
-    private static readonly Error DefaultMembershipNotConfigured = new(
-        "Auth.DefaultMembershipNotConfigured",
-        "Configuration error. Default membership level does not exist.");
-
     private static readonly Error CustomerProfileAlreadyExists = new(
         "Customer.ProfileAlreadyExists",
         "A customer profile already exists for this user.");
+
+    private static readonly Error RegistrationEmailAlreadyExists = new(
+        "AUTH_EMAIL_ALREADY_EXISTS",
+        "Email address is already registered.");
+
+    private static readonly Error RegistrationPhoneAlreadyExists = new(
+        "AUTH_PHONE_ALREADY_EXISTS",
+        "Phone number is already registered.");
 
     private readonly IUserRepository _userRepository;
     private readonly IJwtTokenService _jwtTokenService;
@@ -41,6 +49,9 @@ public sealed class AuthService : IAuthService
     private readonly ICustomerRepository _customerRepository;
     private readonly IMembershipLevelRepository _membershipLevelRepository;
     private readonly ISqlConnectionFactory _sqlConnectionFactory;
+    private readonly IMyProfileRepository _myProfileRepository;
+    private readonly ILogger<AuthService> _logger;
+    private readonly IValidator<LoginByPhoneNumberRequest> _loginByPhoneNumberRequestValidator;
 
     public AuthService(
         IUserRepository userRepository,
@@ -53,7 +64,10 @@ public sealed class AuthService : IAuthService
         IUserRoleRepository userRoleRepository,
         ICustomerRepository customerRepository,
         IMembershipLevelRepository membershipLevelRepository,
-        ISqlConnectionFactory sqlConnectionFactory)
+        ISqlConnectionFactory sqlConnectionFactory,
+        IMyProfileRepository myProfileRepository,
+        ILogger<AuthService> logger,
+        IValidator<LoginByPhoneNumberRequest> loginByPhoneNumberRequestValidator)
     {
         _userRepository = userRepository;
         _jwtTokenService = jwtTokenService;
@@ -66,6 +80,9 @@ public sealed class AuthService : IAuthService
         _customerRepository = customerRepository;
         _membershipLevelRepository = membershipLevelRepository;
         _sqlConnectionFactory = sqlConnectionFactory;
+        _myProfileRepository = myProfileRepository;
+        _logger = logger;
+        _loginByPhoneNumberRequestValidator = loginByPhoneNumberRequestValidator;
     }
 
     public async Task<Result<RegisterResponse>> RegisterAsync(RegisterRequest request, CancellationToken cancellationToken = default)
@@ -76,13 +93,20 @@ public sealed class AuthService : IAuthService
             return Result.Failure<RegisterResponse>(validationError);
         }
 
-        var normalizedEmail = request.Email.Trim();
+        var normalizedEmail = request.Email.Trim().ToLowerInvariant();
         var fullName = request.FullName!.Trim();
         var phoneNumber = request.PhoneNumber!.Trim();
 
         if (await _userRepository.ExistsByEmailAsync(normalizedEmail, cancellationToken: cancellationToken))
         {
-            return Result.Failure<RegisterResponse>(UserErrors.EmailAlreadyExists(normalizedEmail));
+            _logger.LogInformation("Registration rejected because email is already registered.");
+            return Result.Failure<RegisterResponse>(RegistrationEmailAlreadyExists);
+        }
+
+        if (await _userRepository.ExistsByPhoneNumberAsync(phoneNumber, cancellationToken))
+        {
+            _logger.LogInformation("Registration rejected because phone number is already registered.");
+            return Result.Failure<RegisterResponse>(RegistrationPhoneAlreadyExists);
         }
 
         // Resolve reference data before writing anything so a misconfigured system fails without side effects.
@@ -93,10 +117,6 @@ public sealed class AuthService : IAuthService
         }
 
         var membershipLevelId = await _membershipLevelRepository.GetDefaultMembershipLevelIdAsync(cancellationToken);
-        if (membershipLevelId is null)
-        {
-            return Result.Failure<RegisterResponse>(DefaultMembershipNotConfigured);
-        }
 
         var passwordHash = BCrypt.Net.BCrypt.HashPassword(request.Password);
         var userResult = User.Create(
@@ -118,11 +138,31 @@ public sealed class AuthService : IAuthService
         connection.Open();
         using var transaction = connection.BeginTransaction(IsolationLevel.ReadCommitted);
 
+        _logger.LogInformation("Registration started.");
         try
         {
-            var userId = await _userRepository.CreateUserAsync(user, transaction, cancellationToken);
+            Guid userId;
+            try
+            {
+                userId = await _userRepository.CreateUserAsync(user, transaction, cancellationToken);
+            }
+            catch (RegistrationConflictException exception) when (
+                exception.ConstraintName is "ux_users_email" or "ux_users_normalized_email")
+            {
+                transaction.Rollback();
+                return Result.Failure<RegisterResponse>(RegistrationEmailAlreadyExists);
+            }
+            catch (RegistrationConflictException exception) when (
+                exception.ConstraintName == "ux_users_active_phone_number")
+            {
+                transaction.Rollback();
+                return Result.Failure<RegisterResponse>(RegistrationPhoneAlreadyExists);
+            }
 
-            await _userRoleRepository.AssignRoleAsync(userId, customerRoleId.Value, transaction, cancellationToken);
+            _logger.LogInformation("Registration user record created. UserId={UserId}", userId);
+
+            await _userRoleRepository.AssignRoleAsync(userId, customerRoleId.Value, userId, transaction, cancellationToken);
+            _logger.LogInformation("Registration CUSTOMER role assigned. UserId={UserId}", userId);
 
             if (await _customerRepository.ExistsByUserIdAsync(userId, transaction, cancellationToken))
             {
@@ -134,22 +174,35 @@ public sealed class AuthService : IAuthService
                 new CreateCustomerInternalRequest
                 {
                     UserId = userId,
-                    MembershipLevelId = membershipLevelId.Value,
+                    MembershipLevelId = membershipLevelId,
                     FullName = fullName,
                     Email = normalizedEmail,
                     PhoneNumber = phoneNumber,
                     IsGuest = false,
                     LoyaltyPointsBalance = 0,
-                    IsActive = true
+                    IsActive = true,
+                    CreatedBy = userId
                 },
                 transaction,
                 cancellationToken);
 
+            _logger.LogInformation("Customer profile created during registration. UserId={UserId}", userId);
+            cancellationToken.ThrowIfCancellationRequested();
             transaction.Commit();
+            _logger.LogInformation("Registration transaction committed. UserId={UserId}", userId);
         }
         catch
         {
-            transaction.Rollback();
+            try
+            {
+                transaction.Rollback();
+                _logger.LogWarning("Registration transaction rolled back.");
+            }
+            catch
+            {
+                _logger.LogError("Registration transaction rollback failed.");
+            }
+
             throw;
         }
 
@@ -169,12 +222,38 @@ public sealed class AuthService : IAuthService
             return Result.Failure<AuthResponse>(new Error("Auth.InvalidCredentials", "Invalid email or password."));
         }
 
+        return await AuthenticateUserAsync(user, request.Password, cancellationToken);
+    }
+
+    public async Task<Result<AuthResponse>> LoginByPhoneNumberAsync(LoginByPhoneNumberRequest request, CancellationToken cancellationToken = default)
+    {
+        var validationResult = await _loginByPhoneNumberRequestValidator.ValidateAsync(request, cancellationToken);
+        if (!validationResult.IsValid)
+        {
+            return Result.Failure<AuthResponse>(new Error(
+                "Auth.InvalidRequest",
+                string.Join("; ", validationResult.Errors.Select(error => error.ErrorMessage))));
+        }
+
+        var phoneNumber = request.PhoneNumber.Trim();
+        var user = await _authRepository.GetByPhoneNumberAsync(phoneNumber, cancellationToken);
+        if (user is null)
+        {
+            return Result.Failure<AuthResponse>(new Error("Auth.InvalidCredentials", "Invalid email or password."));
+        }
+
+        return await AuthenticateUserAsync(user, request.Password, cancellationToken);
+    }
+
+    private async Task<Result<AuthResponse>> AuthenticateUserAsync(User user, string password, CancellationToken cancellationToken)
+    {
+
         if (!user.IsActive)
         {
             return Result.Failure<AuthResponse>(new Error("Auth.UserDisabled", "User account is disabled."));
         }
 
-        if (!BCrypt.Net.BCrypt.Verify(request.Password, user.PasswordHash))
+        if (!BCrypt.Net.BCrypt.Verify(password, user.PasswordHash))
         {
             return Result.Failure<AuthResponse>(new Error("Auth.InvalidCredentials", "Invalid email or password."));
         }
@@ -222,6 +301,11 @@ public sealed class AuthService : IAuthService
             return Result.Failure<AuthResponse>(new Error("Auth.UserDisabled", "User account is disabled."));
         }
 
+        var roles = await _permissionService.GetUserRolesAsync(user.Id, cancellationToken);
+        var permissions = await _permissionService.GetUserPermissionsAsync(user.Id, cancellationToken);
+        var avatarUrl = await GetAvatarUrlAsync(user.Id, cancellationToken);
+        var accessToken = _jwtTokenService.GenerateAccessToken(user.Id, user.Email, roles, permissions);
+
         var oldToken = refreshToken;
         var newRefreshTokenValue = _jwtTokenService.GenerateRefreshToken();
         var newRefreshTokenId = Guid.NewGuid();
@@ -244,11 +328,6 @@ public sealed class AuthService : IAuthService
         await _authRepository.UpdateRefreshTokenAsync(oldToken, cancellationToken);
         await _unitOfWork.SaveChangesAsync(cancellationToken);
 
-        var roles = await _permissionService.GetUserRolesAsync(user.Id, cancellationToken);
-        var permissions = await _permissionService.GetUserPermissionsAsync(user.Id, cancellationToken);
-
-        var accessToken = _jwtTokenService.GenerateAccessToken(user.Id, user.Email, roles, permissions);
-
         return Result.Success(new AuthResponse
         {
             AccessToken = accessToken,
@@ -258,7 +337,9 @@ public sealed class AuthService : IAuthService
             {
                 Id = user.Id,
                 Email = user.Email,
+                FullName = user.FullName,
                 PhoneNumber = user.PhoneNumber,
+                AvatarUrl = avatarUrl,
                 IsActive = user.IsActive,
                 IsEmailVerified = user.IsEmailVerified,
                 Roles = roles,
@@ -302,6 +383,42 @@ public sealed class AuthService : IAuthService
         return Result.Success();
     }
 
+    public async Task<Result> ChangePasswordAsync(Guid userId, string currentPassword, string newPassword,
+        string confirmPassword, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(currentPassword) || string.IsNullOrWhiteSpace(newPassword)
+            || newPassword.Length < 8 || System.Text.Encoding.UTF8.GetByteCount(newPassword) > 72
+            || newPassword != confirmPassword || currentPassword == newPassword)
+        {
+            return Result.Failure(new Error("Auth.InvalidNewPassword", "Invalid new password."));
+        }
+
+        var incorrectPassword = Result.Failure(new Error("Auth.IncorrectCurrentPassword", "Incorrect current password."));
+        var result = incorrectPassword;
+        await _unitOfWork.ExecuteInTransactionAsync(async token =>
+        {
+            var user = await _userRepository.GetByIdAsync(userId, token);
+            if (user is null || !user.IsActive || !BCrypt.Net.BCrypt.Verify(currentPassword, user.PasswordHash))
+                return;
+
+            var previousHash = user.PasswordHash;
+            var now = _dateTimeProvider.UtcNow;
+            result = user.ChangePassword(BCrypt.Net.BCrypt.HashPassword(newPassword), now, userId);
+            if (result.IsFailure) return;
+
+            if (!await _authRepository.TryUpdatePasswordAsync(user, previousHash, token))
+            {
+                result = incorrectPassword;
+                return;
+            }
+
+            await _authRepository.RevokeAllActiveRefreshTokensAsync(userId, now, token);
+            await _authRepository.CloseAllSessionsAsync(userId, now, token);
+            await _unitOfWork.SaveChangesAsync(token);
+        }, cancellationToken);
+        return result;
+    }
+
     public async Task<Result<CurrentUserResponse>> GetCurrentUserAsync(Guid userId, CancellationToken cancellationToken = default)
     {
         var user = await _userRepository.GetByIdAsync(userId, cancellationToken);
@@ -310,17 +427,21 @@ public sealed class AuthService : IAuthService
             return Result.Failure<CurrentUserResponse>(UserErrors.NotFound(userId));
         }
 
-        var roles = await _permissionService.GetUserRolesAsync(user.Id, cancellationToken);
+        var roleNames = await _permissionService.GetUserRoleNamesAsync(user.Id, cancellationToken);
         var permissions = await _permissionService.GetUserPermissionsAsync(user.Id, cancellationToken);
+        var avatarUrl = await GetAvatarUrlAsync(user.Id, cancellationToken);
 
         return Result.Success(new CurrentUserResponse
         {
             Id = user.Id,
             Email = user.Email,
+            FullName = user.FullName,
             PhoneNumber = user.PhoneNumber,
+            AvatarUrl = avatarUrl,
             IsActive = user.IsActive,
             IsEmailVerified = user.IsEmailVerified,
-            Roles = roles,
+            Roles = roleNames.Keys.ToArray(),
+            RoleNames = roleNames,
             Permissions = permissions
         });
     }
@@ -329,6 +450,7 @@ public sealed class AuthService : IAuthService
     {
         var roles = await _permissionService.GetUserRolesAsync(user.Id, cancellationToken);
         var permissions = await _permissionService.GetUserPermissionsAsync(user.Id, cancellationToken);
+        var avatarUrl = await GetAvatarUrlAsync(user.Id, cancellationToken);
 
         var accessToken = _jwtTokenService.GenerateAccessToken(user.Id, user.Email, roles, permissions);
         var refreshToken = _jwtTokenService.GenerateRefreshToken();
@@ -359,6 +481,7 @@ public sealed class AuthService : IAuthService
                 Email = user.Email,
                 FullName = user.FullName,
                 PhoneNumber = user.PhoneNumber,
+                AvatarUrl = avatarUrl,
                 IsActive = user.IsActive,
                 IsEmailVerified = user.IsEmailVerified,
                 Roles = roles,
@@ -375,9 +498,15 @@ public sealed class AuthService : IAuthService
             return new Error("Auth.InvalidRequest", "Email and password are required.");
         }
 
-        if (string.IsNullOrWhiteSpace(request.FullName))
+        var email = request.Email.Trim();
+        if (email.Length > 100 || !AccountInput.IsEmail(request.Email))
         {
-            return new Error("Auth.InvalidRequest", "Full name is required.");
+            return new Error("Auth.InvalidRequest", "Email phải có tên dùng 6–30 ký tự và tên miền hợp lệ.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.FullName) || System.Text.RegularExpressions.Regex.IsMatch(request.FullName, @"\p{N}"))
+        {
+            return new Error("Auth.InvalidRequest", "Họ tên là bắt buộc và không được chứa số.");
         }
 
         if (request.FullName.Trim().Length > MaxCustomerFullNameLength)
@@ -400,6 +529,7 @@ public sealed class AuthService : IAuthService
 
     private async Task<Result<RegisterResponse>> CreateRegisterResponseAsync(User user, CancellationToken cancellationToken)
     {
+        var avatarUrl = await GetAvatarUrlAsync(user.Id, cancellationToken);
         return Result.Success(new RegisterResponse
         {
             User = new CurrentUserResponse
@@ -408,9 +538,21 @@ public sealed class AuthService : IAuthService
                 Email = user.Email,
                 FullName = user.FullName,
                 PhoneNumber = user.PhoneNumber,
+                AvatarUrl = avatarUrl,
                 IsActive = user.IsActive,
                 IsEmailVerified = user.IsEmailVerified
             }
         });
+    }
+
+    private async Task<string?> GetAvatarUrlAsync(
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        var profile = await _myProfileRepository.GetByUserIdAsync(
+            userId,
+            null,
+            cancellationToken);
+        return profile?.AvatarUrl;
     }
 }
