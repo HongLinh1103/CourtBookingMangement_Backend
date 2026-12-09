@@ -2,6 +2,8 @@ using CourtBookingManagement.Api.Common.Constants;
 using CourtBookingManagement.Api.Common.Exceptions;
 using CourtBookingManagement.Api.Common.Responses;
 using CourtBookingManagement.Application.Branches.Services;
+using CourtBookingManagement.Application.Auth.Exceptions;
+using CourtBookingManagement.Application.Bookings.Exceptions;
 using CourtBookingManagement.Infrastructure.FileStorage;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
@@ -10,14 +12,21 @@ using Npgsql;
 namespace CourtBookingManagement.Api.Common.Middleware;
 
 public sealed class ApiExceptionHandler(
-    ILogger<ApiExceptionHandler> logger,
-    IHostEnvironment environment) : IExceptionHandler
+    ILogger<ApiExceptionHandler> logger) : IExceptionHandler
 {
     public async ValueTask<bool> TryHandleAsync(
         HttpContext httpContext,
         Exception exception,
         CancellationToken cancellationToken)
     {
+        if (exception is OperationCanceledException && httpContext.RequestAborted.IsCancellationRequested)
+        {
+            logger.LogInformation(
+                "Request {TraceId} was cancelled by the client.",
+                httpContext.TraceIdentifier);
+            return true;
+        }
+
         var (statusCode, errorCode, message, validationErrors) = exception switch
         {
             BranchAlreadyExistsException => (
@@ -35,6 +44,11 @@ public sealed class ApiExceptionHandler(
                 ErrorCodes.Forbidden,
                 exception.Message,
                 (IReadOnlyCollection<ValidationError>?)null),
+            BranchAccessDeniedException => (
+                StatusCodes.Status403Forbidden,
+                ErrorCodes.BranchAccessDenied,
+                exception.Message,
+                (IReadOnlyCollection<ValidationError>?)null),
             FluentValidation.ValidationException validationException => (
                 StatusCodes.Status400BadRequest,
                 ErrorCodes.Validation,
@@ -42,10 +56,15 @@ public sealed class ApiExceptionHandler(
                 validationException.Errors
                     .Select(error => new ValidationError(error.PropertyName, error.ErrorMessage, error.ErrorCode))
                     .ToArray()),
-            FileStorageException fileStorageException => (
+            FileStorageException => (
                 StatusCodes.Status502BadGateway,
                 ErrorCodes.Unexpected,
-                fileStorageException.Message,
+                "A file storage service error occurred.",
+                (IReadOnlyCollection<ValidationError>?)null),
+            BookingLockServiceUnavailableException => (
+                StatusCodes.Status503ServiceUnavailable,
+                "Booking.LockServiceUnavailable",
+                "The booking lock service is temporarily unavailable.",
                 (IReadOnlyCollection<ValidationError>?)null),
             ApiException apiException => (
                 apiException switch
@@ -75,7 +94,7 @@ public sealed class ApiExceptionHandler(
             _ => (
                 StatusCodes.Status500InternalServerError,
                 ErrorCodes.Unexpected,
-                environment.IsDevelopment() ? exception.Message : "An unexpected error occurred.",
+                "An unexpected error occurred.",
                 (IReadOnlyCollection<ValidationError>?)null)
         };
 

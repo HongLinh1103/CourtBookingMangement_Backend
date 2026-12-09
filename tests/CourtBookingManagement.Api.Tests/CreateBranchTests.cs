@@ -424,7 +424,7 @@ public sealed class CreateBranchTests
         Assert.Single(data.EnumerateObject());
 
         using var listResponse = await client.GetAsync("/api/branches");
-        Assert.Equal(HttpStatusCode.Forbidden, listResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
 
         using var updateResponse = await client.PutAsJsonAsync(
             $"/api/branches/{expected.Id}",
@@ -481,6 +481,14 @@ public sealed class CreateBranchTests
 
     private sealed class StubBranchRepository(Guid ownerId) : IBranchRepository
     {
+
+        public Task<IReadOnlyList<BranchLookupResponse>> GetBranchesForUserAsync(
+            Guid userId,
+            CancellationToken cancellationToken)
+        {
+            return Task.FromResult<IReadOnlyList<BranchLookupResponse>>([]);
+        }
+
         public bool BranchExists { get; init; }
         public bool FailCourtInsert { get; init; }
         public bool FailPricingInsert { get; init; }

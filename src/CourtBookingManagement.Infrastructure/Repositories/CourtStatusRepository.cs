@@ -1,6 +1,7 @@
 using CourtBookingManagement.Application.Abstractions.Data;
 using CourtBookingManagement.Application.CourtStatus.DTOs;
 using CourtBookingManagement.Application.CourtStatus.Interfaces;
+using CourtBookingManagement.Domain.Bookings;
 using CourtBookingManagement.Infrastructure.Persistence;
 using CourtBookingManagement.Infrastructure.Persistence.Entities;
 using Dapper;
@@ -247,13 +248,27 @@ public sealed class CourtStatusRepository(ApplicationDbContext db, ISqlConnectio
 
     public async Task<CourtStatusResponse?> GetBoardAsync(Guid branchId, DateOnly date, CancellationToken ct)
     {
-        const string sql = "SELECT * FROM booking.fn_get_court_status(@BranchId, CAST(@Date AS DATE));";
+        const string sql = """
+            SELECT DISTINCT board.branch_id, board.branch_name, board.open_time, board.close_time,
+                board.court_id, board.court_number, board.court_name, board.court_status,
+                board.booking_id, board.start_time, board.end_time, board.booking_date,
+                board.booking_type, board.booking_status,
+                CASE WHEN (booking.total_amount > 0 AND booking.paid_amount >= booking.total_amount) OR EXISTS (
+                    SELECT 1
+                    FROM payment.payment_transactions attempt
+                    WHERE attempt.booking_id = board.booking_id
+                      AND attempt.provider = 'SEPAY'
+                      AND attempt.status = 'PAID'
+                ) THEN 'PAID' ELSE board.payment_status END AS payment_status,
+                COALESCE(booking.contact_name, board.customer_name) AS customer_name,
+                COALESCE(booking.contact_phone, board.phone_number) AS phone_number, board.title, board.color
+            FROM booking.fn_get_court_status(@BranchId, CAST(@Date AS DATE)) AS board
+            LEFT JOIN booking.bookings booking ON booking.id = board.booking_id
+            ORDER BY board.court_number, board.start_time;
+            """;
         using var connection = sqlConnectionFactory.CreateConnection();
-        var d = date.ToString("yyyy-MM-dd");
         var command = new CommandDefinition(sql, new { BranchId = branchId, Date = date.ToString("yyyy-MM-dd") }, cancellationToken: ct);
         var rows = (await connection.QueryAsync<CourtStatusRow>(command)).ToList();
-
-        var rows1 = (await connection.QueryAsync<dynamic>(command)).ToList();
 
         if (rows.Count == 0) return null;
 
@@ -268,7 +283,9 @@ public sealed class CourtStatusRepository(ApplicationDbContext db, ISqlConnectio
             .ToList();
 
         var scheduleItems = rows
-            .Where(x => x.BookingId != null)
+            .Where(x => x.BookingId != null &&
+                        !string.Equals(x.BookingStatus, BookingStatuses.Cancelled, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(x.BookingStatus, BookingStatuses.Expired, StringComparison.OrdinalIgnoreCase))
             .Select(x => new ScheduleItemDto(
                 x.BookingId!.Value,
                 x.CourtId,
